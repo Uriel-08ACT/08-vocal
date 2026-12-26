@@ -1,0 +1,47 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: macOS, args: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" }
+          - { os: windows-latest, name: Windows, args: "" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release "${{ matrix.args }}"
+        if: runner.os == 'macOS'
+      - name: Configure
+        run: cmake -B build
+        if: runner.os == 'Windows'
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "dist/08 Vocal"
+          cp -R "build/Vocal08_artefacts/Release/VST3/08 Vocal.vst3" "build/Vocal08_artefacts/Release/AU/08 Vocal.component" "dist/08 Vocal/"
+          for p in "dist/08 Vocal/"*; do codesign --force --deep --sign - "$p"; codesign --verify --deep "$p"; done
+          # ditto keeps bundle permissions and signatures, which a plain artifact upload loses.
+          ditto -c -k "dist/08 Vocal" "08-Vocal-macOS.zip"
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "build/Vocal08_artefacts/Release/VST3/08 Vocal.vst3" -DestinationPath 08-Vocal-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 08-Vocal-${{ matrix.name }}
+          path: 08-Vocal-*.zip
+          if-no-files-found: error
