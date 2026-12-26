@@ -16,7 +16,7 @@ Exports and captures are saved in `Documents/08 Vocal`. Projects refer to those 
 
 ## Install
 
-Download the zip for your system from the latest **Actions > Build** run.
+Download the zip for your system from the [latest release](https://github.com/Uriel-08ACT/08-vocal/releases/latest).
 
 - **Windows:** copy `08 Vocal.vst3` to `C:\Program Files\Common Files\VST3`.
 - **macOS:** copy `08 Vocal.vst3` to `~/Library/Audio/Plug-Ins/VST3` and `08 Vocal.component` to `~/Library/Audio/Plug-Ins/Components`.

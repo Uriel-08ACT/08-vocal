@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write # to publish releases
 
 jobs:
   build:
@@ -45,3 +45,12 @@ jobs:
           name: 08-Vocal-${{ matrix.name }}
           path: 08-Vocal-*.zip
           if-no-files-found: error
+      # Pushing a version tag publishes each zip as soon as its own build is ready.
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "08 Vocal $GITHUB_REF_NAME" --notes-file .github/release-notes.md || gh release view "$GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" 08-Vocal-*.zip --clobber
