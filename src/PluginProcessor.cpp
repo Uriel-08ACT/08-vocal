@@ -13,9 +13,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
                     juce::StringArray { "1/4 BAR", "1/2 BAR", "1 BAR", "2 BARS", "4 BARS" }, 1));
     layout.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "mode", 1 }, "Mode",
                     juce::StringArray { "VOX", "INST" }, 0));
-    for (const auto* id : { "phone", "chorus", "drive", "tremolo" })
-        layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id, 1 },
-                        juce::String (id).substring (0, 1).toUpperCase() + juce::String (id).substring (1), false));
+    for (const auto* id : effectIds)
+        layout.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id, 1 },
+                        juce::String (id).substring (0, 1).toUpperCase() + juce::String (id).substring (1),
+                        juce::NormalisableRange<float> (0.0f, 1.0f, 0.01f), 0.0f));
+    layout.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "auto", 1 }, "Auto Place", false));
     return layout;
 }
 
@@ -104,11 +106,24 @@ bool Vocal08Processor::isBusesLayoutSupported (const BusesLayout& layouts) const
 void Vocal08Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
-    const auto numSamples = buffer.getNumSamples();
     const auto numChannels = buffer.getNumChannels();
     if (numChannels == 0)
         return;
 
+    const auto transport = readTransport();
+    if (capturing)
+        recordCapture (buffer, transport);
+    else if (previewing)
+        playPreview (buffer);
+    else if (transport.playing && placed && isOn ("auto"))
+        playInPlace (buffer, transport);
+    else
+        placing = false;
+}
+
+Vocal08Processor::Transport Vocal08Processor::readTransport()
+{
+    Transport transport;
     if (auto* head = getPlayHead())
         if (const auto position = head->getPosition())
         {
@@ -116,58 +131,110 @@ void Vocal08Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 bpm = *hostBpm;
             if (const auto sig = position->getTimeSignature(); sig && sig->numerator > 0 && sig->denominator > 0)
                 beatsPerBar = 4.0 * sig->numerator / sig->denominator;
+            if (const auto ppq = position->getPpqPosition())
+            {
+                transport.known = true;
+                transport.playing = position->getIsPlaying();
+                transport.ppq = *ppq;
+            }
         }
+    return transport;
+}
 
-    if (capturing)
+void Vocal08Processor::recordCapture (const juce::AudioBuffer<float>& buffer, const Transport& transport)
+{
+    const juce::SpinLock::ScopedTryLockType lock (captureLock);
+    if (! lock.isLocked() || captureFinished)
+        return;
+
+    const auto at = captureLength.load();
+    if (transport.known)
     {
-        const juce::SpinLock::ScopedTryLockType lock (captureLock);
-        if (lock.isLocked())
+        const auto stopped = ! transport.playing;
+        const auto jumped = at > 0 && std::abs (transport.ppq - expectedPpq) > 0.1;
+        if (at > 0 && (stopped || jumped))
+            captureFinished = true;
+        if (stopped || captureFinished)
+            return;
+
+        if (at == 0)
         {
-            const auto at = captureLength.load();
-            const auto count = juce::jmin (numSamples, captureBuffer.getNumSamples() - at);
-            for (int ch = 0; ch < 2 && count > 0; ++ch)
-                captureBuffer.copyFrom (ch, at, buffer, juce::jmin (ch, numChannels - 1), 0, count);
-            captureLength = at + juce::jmax (0, count);
+            capturePpq = transport.ppq;
+            captureBpm = bpm.load();
+            captureAnchored = true;
         }
+        expectedPpq = transport.ppq + buffer.getNumSamples() / rate.load() * bpm.load() / 60.0;
     }
 
-    if (previewing)
+    const auto count = juce::jmin (buffer.getNumSamples(), captureBuffer.getNumSamples() - at);
+    for (int ch = 0; ch < 2; ++ch)
+        captureBuffer.copyFrom (ch, at, buffer, juce::jmin (ch, buffer.getNumChannels() - 1), 0, count);
+    captureLength = at + count;
+    if (at + count >= captureBuffer.getNumSamples())
+        captureFinished = true;
+}
+
+static void addRiserSample (juce::AudioBuffer<float>& buffer, int at, const riser::Stereo& riser, size_t index)
+{
+    if (buffer.getNumChannels() == 1)
+        buffer.addSample (0, at, 0.5f * (riser.left[index] + riser.right[index]));
+    else
     {
-        const juce::SpinLock::ScopedTryLockType lock (riserLock);
-        if (lock.isLocked() && riserAudio != nullptr && ! riserAudio->empty())
-        {
-            const auto length = (int) riserAudio->size();
-            if (rewind.exchange (false) || playIndex >= length)
-                playIndex = 0;
-
-            for (int i = 0; i < numSamples; ++i)
-            {
-                const auto index = (size_t) playIndex;
-                if (numChannels == 1)
-                    buffer.addSample (0, i, 0.5f * (riserAudio->left[index] + riserAudio->right[index]));
-                else
-                {
-                    buffer.addSample (0, i, riserAudio->left[index]);
-                    buffer.addSample (1, i, riserAudio->right[index]);
-                }
-
-                if (++playIndex >= length)
-                {
-                    playIndex = 0;
-                    if (! loop)
-                    {
-                        previewing = false;
-                        break;
-                    }
-                }
-            }
-            previewPosition = (double) playIndex / length;
-        }
+        buffer.addSample (0, at, riser.left[index]);
+        buffer.addSample (1, at, riser.right[index]);
     }
 }
 
+void Vocal08Processor::playPreview (juce::AudioBuffer<float>& buffer)
+{
+    const juce::SpinLock::ScopedTryLockType lock (riserLock);
+    if (! lock.isLocked() || riserAudio == nullptr)
+        return;
+
+    const auto length = (int) riserAudio->size();
+    if (rewind.exchange (false) || playIndex >= length)
+        playIndex = 0;
+
+    for (int i = 0; i < buffer.getNumSamples(); ++i)
+    {
+        addRiserSample (buffer, i, *riserAudio, (size_t) playIndex);
+        if (++playIndex >= length)
+        {
+            playIndex = 0;
+            if (! loop)
+            {
+                previewing = false;
+                break;
+            }
+        }
+    }
+    previewPosition = (double) playIndex / length;
+}
+
+void Vocal08Processor::playInPlace (juce::AudioBuffer<float>& buffer, const Transport& transport)
+{
+    const juce::SpinLock::ScopedTryLockType lock (riserLock);
+    if (! lock.isLocked() || riserAudio == nullptr)
+        return;
+
+    // The riser's last sample lands on the vocal's first. Within a steady run the index just counts
+    // on, so rounding of the host position cannot cause clicks; a jump or tempo change resyncs it.
+    const auto length = (juce::int64) riserAudio->size();
+    const auto samplesToVocal = (vocalPpq - transport.ppq) * 60.0 / bpm * rate;
+    const auto wanted = length - (juce::int64) std::llround (samplesToVocal);
+    if (! placing || std::abs (wanted - placeIndex) > 32)
+        placeIndex = wanted;
+    placing = true;
+
+    for (int i = 0; i < buffer.getNumSamples(); ++i, ++placeIndex)
+        if (placeIndex >= 0 && placeIndex < length)
+            addRiserSample (buffer, i, *riserAudio, (size_t) placeIndex);
+}
+
 //==============================================================================
-bool Vocal08Processor::loadSource (const juce::File& file, double start)
+bool Vocal08Processor::loadSource (const juce::File& file, double start) { return loadSource (file, start, {}); }
+
+bool Vocal08Processor::loadSource (const juce::File& file, double start, Anchor newAnchor)
 {
     juce::AudioFormatManager formats;
     formats.registerBasicFormats();
@@ -186,6 +253,7 @@ bool Vocal08Processor::loadSource (const juce::File& file, double start)
     {
         const juce::ScopedLock lock (sourceLock);
         sourceFile = file;
+        anchor = newAnchor;
     }
     setStartSeconds (start);
     return true;
@@ -200,7 +268,13 @@ void Vocal08Processor::setStartSeconds (double seconds)
 
 void Vocal08Processor::startCapture()
 {
-    captureLength = 0;
+    {
+        const juce::SpinLock::ScopedLockType lock (captureLock);
+        captureLength = 0;
+        captureFinished = false;
+        captureAnchored = false;
+    }
+    setPreviewing (false);
     capturing = true;
 }
 
@@ -219,8 +293,11 @@ void Vocal08Processor::stopCapture()
 
     const auto file = getFolder ("Captures").getNonexistentChildFile (
         "Capture " + juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H.%M.%S"), ".wav", false);
-    if (writeWav (file, captured, rate))
-        loadSource (file);
+    if (! writeWav (file, captured, rate) || ! loadSource (file, 0.0, { captureAnchored, capturePpq, captureBpm }))
+        return;
+
+    if (captureAnchored)
+        parameters.getParameter ("auto")->setValueNotifyingHost (1.0f);
 }
 
 void Vocal08Processor::setPreviewing (bool shouldPlay)
@@ -240,13 +317,9 @@ Vocal08Processor::RenderKey Vocal08Processor::currentKey() const
     key.beats = beatsPerBar * std::pow (2.0, choice - 2);
     key.start = startSeconds;
     key.source = sourceVersion;
-    key.flags = 0;
-    int bit = 1;
-    for (const auto* id : { "mode", "phone", "chorus", "drive", "tremolo" })
-    {
-        key.flags |= isOn (id) ? bit : 0;
-        bit <<= 1;
-    }
+    key.instrument = isOn ("mode");
+    for (size_t i = 0; i < effectIds.size(); ++i)
+        key.amounts[i] = parameters.getRawParameterValue (effectIds[i])->load();
     return key;
 }
 
@@ -254,18 +327,20 @@ void Vocal08Processor::timerCallback()
 {
     juce::File toLoad;
     double toStart = 0.0;
+    Anchor toAnchor;
     {
         const juce::ScopedLock lock (sourceLock);
         if (std::exchange (hasPending, false))
         {
             toLoad = pendingFile;
             toStart = pendingStart;
+            toAnchor = pendingAnchor;
         }
     }
     if (toLoad != juce::File())
-        loadSource (toLoad, toStart);
+        loadSource (toLoad, toStart, toAnchor);
 
-    if (isCapturing() && getCapturedSeconds() >= maxCaptureSeconds - 0.01)
+    if (isCapturing() && captureFinished)
         stopCapture();
 
     if (const auto key = currentKey(); ! source.empty() && ! (key == rendered))
@@ -280,11 +355,8 @@ void Vocal08Processor::renderRiser (const RenderKey& key)
     s.sampleRate = key.rate;
     s.bpm = key.bpm;
     s.beats = key.beats;
-    s.instrument = key.flags & 1;
-    s.phone = key.flags & 2;
-    s.chorus = key.flags & 4;
-    s.drive = key.flags & 8;
-    s.tremolo = key.flags & 16;
+    s.instrument = key.instrument;
+    std::tie (s.pitch, s.filter, s.phone, s.chorus, s.drive, s.tremolo) = std::tuple_cat (key.amounts);
 
     // The engine only uses the first moments of the phrase, so convert just that part.
     const auto onset = riser::findOnset (source, (size_t) (key.start * sourceRate));
@@ -304,6 +376,10 @@ void Vocal08Processor::renderRiser (const RenderKey& key)
             phrase.right = resample (source.right.data() + onset, (int) count, ratio);
         }
     }
+
+    if (anchor.valid && count > 0)
+        vocalPpq = anchor.ppq + (double) onset / sourceRate * anchor.bpm / 60.0;
+    placed = anchor.valid && count > 0;
 
     auto result = riser::render (phrase, 0, s);
     publishRiser (result.empty() ? nullptr : std::make_shared<const riser::Stereo> (std::move (result)));
@@ -339,6 +415,10 @@ void Vocal08Processor::getStateInformation (juce::MemoryBlock& data)
         const juce::ScopedLock lock (sourceLock);
         state.setProperty ("source", (hasPending ? pendingFile : sourceFile).getFullPathName(), nullptr);
         state.setProperty ("start", hasPending ? pendingStart : savedStart, nullptr);
+        const auto& a = hasPending ? pendingAnchor : anchor;
+        state.setProperty ("anchored", a.valid, nullptr);
+        state.setProperty ("anchorPpq", a.ppq, nullptr);
+        state.setProperty ("anchorBpm", a.bpm, nullptr);
     }
     if (const auto xml = state.createXml())
         copyXmlToBinary (*xml, data);
@@ -359,6 +439,8 @@ void Vocal08Processor::setStateInformation (const void* data, int size)
         const juce::ScopedLock lock (sourceLock);
         pendingFile = juce::File (path);
         pendingStart = state.getProperty ("start", 0.0);
+        pendingAnchor = { state.getProperty ("anchored", false), state.getProperty ("anchorPpq", 0.0),
+                          state.getProperty ("anchorBpm", 120.0) };
         hasPending = true;
     }
 }

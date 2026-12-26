@@ -44,9 +44,22 @@ void drawLit (juce::Graphics& g, juce::Rectangle<float> area, float corner)
     g.drawRoundedRectangle (area.reduced (0.75f), corner, 1.5f);
 }
 
-struct Preset { const char* name; int flags; }; // bits: inst, phone, chorus, drive, tremolo
-constexpr Preset presetList[] { { "Clean Pull", 0 }, { "Wide Air", 1 | 4 }, { "Old Radio", 2 | 8 },
-                                { "Dirty Lift", 8 | 4 }, { "Pulse In", 16 | 4 }, { "Soft Wash", 1 } };
+struct Preset
+{
+    const char* name;
+    bool instrument;
+    std::array<float, effectIds.size()> amounts; // pitch, filter, phone, chorus, drive, tremolo
+};
+
+constexpr Preset presetList[] {
+    { "Clean Pull",   false, { 0.0f,  0.0f, 0.0f, 0.0f, 0.0f, 0.0f } },
+    { "Big Climb",    false, { 0.5f,  0.7f, 0.0f, 0.5f, 0.2f, 0.0f } },
+    { "Wide Air",     true,  { 0.0f,  0.4f, 0.0f, 0.8f, 0.0f, 0.0f } },
+    { "Old Radio",    false, { 0.0f,  0.0f, 1.0f, 0.0f, 0.4f, 0.0f } },
+    { "Dirty Lift",   false, { 0.25f, 0.5f, 0.0f, 0.4f, 0.8f, 0.0f } },
+    { "Pulse In",     true,  { 0.0f,  0.6f, 0.0f, 0.4f, 0.0f, 0.9f } },
+    { "Soft Wash",    true,  { 0.0f,  0.8f, 0.0f, 0.2f, 0.0f, 0.0f } },
+    { "Tape Startup", false, { 1.0f,  0.3f, 0.2f, 0.3f, 0.3f, 0.0f } } };
 
 float peakBetween (const riser::Stereo& audio, double from, double to)
 {
@@ -154,15 +167,16 @@ void Vocal08Look::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int 
 void Vocal08Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down)
 {
     const auto area = b.getLocalBounds().toFloat();
+    const auto corner = b.getProperties().contains ("pill") ? area.getHeight() * 0.5f : 10.0f;
     if (b.getToggleState())
-        drawLit (g, area, 10.0f);
+        drawLit (g, area, corner);
     else
-        drawGlass (g, area, 10.0f, down ? 2.0f : over ? 1.5f : 1.0f);
+        drawGlass (g, area, corner, down ? 2.0f : over ? 1.5f : 1.0f);
 }
 
 void Vocal08Look::drawButtonText (juce::Graphics& g, juce::TextButton& b, bool, bool)
 {
-    g.setColour (b.getToggleState() ? rising : chalk);
+    g.setColour ((b.getToggleState() ? rising : chalk).withMultipliedAlpha (b.isEnabled() ? 1.0f : 0.45f));
     g.setFont (font (14.0f, true));
     g.drawFittedText (b.getButtonText(), b.getLocalBounds().reduced (4, 0), juce::Justification::centred, 1);
 }
@@ -172,75 +186,130 @@ void IconButton::paintButton (juce::Graphics& g, bool over, bool down)
 {
     const auto area = getLocalBounds().toFloat();
     const auto on = getToggleState() || showsStop;
-    const auto corner = labelled ? 14.0f : area.getHeight() * 0.5f;
     if (on)
-        drawLit (g, area, corner);
+        drawLit (g, area, area.getHeight() * 0.5f);
     else
-        drawGlass (g, area, corner, down ? 2.0f : over ? 1.5f : 1.0f);
+        drawGlass (g, area, area.getHeight() * 0.5f, down ? 2.0f : over ? 1.5f : 1.0f);
 
-    const auto colour = (on ? rising : chalk).withMultipliedAlpha (isEnabled() ? 1.0f : 0.35f);
-    g.setColour (colour);
-
-    const auto c = labelled ? area.getCentre().translated (0.0f, -10.0f) : area.getCentre();
+    g.setColour ((on ? rising : chalk).withMultipliedAlpha (isEnabled() ? 1.0f : 0.35f));
+    const auto c = area.getCentre();
     juce::Path p;
-    const auto plot = [&] (float halfWidth, auto&& y)
+    if (icon == Icon::play)
     {
-        for (float x = -halfWidth; x <= halfWidth; x += 1.0f)
-            x <= -halfWidth ? p.startNewSubPath (c.x + x, c.y + y (x)) : p.lineTo (c.x + x, c.y + y (x));
+        if (showsStop)
+            p.addRoundedRectangle (c.x - 8.0f, c.y - 8.0f, 16.0f, 16.0f, 2.0f);
+        else
+            p.addTriangle (c.x - 7.0f, c.y - 11.0f, c.x - 7.0f, c.y + 11.0f, c.x + 12.0f, c.y);
+        g.fillPath (p);
+        return;
+    }
+
+    constexpr auto end = 5.7f;
+    p.addCentredArc (c.x, c.y, 11.0f, 11.0f, 0.0f, 0.6f, end, true);
+    const auto tip = c.getPointOnCircumference (11.0f, end);
+    const auto back = end - juce::MathConstants<float>::halfPi;
+    p.startNewSubPath (tip.getPointOnCircumference (7.0f, back - 0.75f));
+    p.lineTo (tip);
+    p.lineTo (tip.getPointOnCircumference (7.0f, back + 0.75f));
+    g.strokePath (p, { 2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded });
+}
+
+//==============================================================================
+EffectTile::EffectTile (const juce::String& name, Icon i) : icon (i)
+{
+    setName (name);
+    setTitle (name);
+    setTooltip ("Click to switch on or off, drag up or down for the amount");
+    setSliderStyle (juce::Slider::LinearBarVertical);
+    setSliderSnapsToMousePosition (false);
+    setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+    setScrollWheelEnabled (true);
+}
+
+void EffectTile::mouseUp (const juce::MouseEvent& e)
+{
+    // Toggle before the base class ends the gesture, so hosts record it as one edit.
+    if (! e.mouseWasDraggedSinceMouseDown())
+    {
+        if (getValue() > 0.0)
+        {
+            lastAmount = getValue();
+            setValue (0.0, juce::sendNotificationSync);
+        }
+        else
+            setValue (lastAmount, juce::sendNotificationSync);
+    }
+    juce::Slider::mouseUp (e);
+}
+
+void EffectTile::paint (juce::Graphics& g)
+{
+    const auto area = getLocalBounds().toFloat();
+    const auto amount = (float) getValue();
+    const auto on = amount > 0.0f;
+    drawGlass (g, area, 14.0f, isMouseOverOrDragging() ? 1.5f : 1.0f);
+
+    if (on)
+    {
+        // The tile fills like a glass with the amount.
+        juce::Graphics::ScopedSaveState saved (g);
+        juce::Path outline;
+        outline.addRoundedRectangle (area, 14.0f);
+        g.reduceClipRegion (outline);
+        const auto level = area.withTop (area.getBottom() - amount * area.getHeight());
+        g.setGradientFill ({ heat (0.4f + 0.6f * amount).withAlpha (0.34f), level.getTopLeft(),
+                             quiet.withAlpha (0.18f), area.getBottomLeft(), false });
+        g.fillRect (level);
+        g.setColour (heat (0.4f + 0.6f * amount).withAlpha (0.35f));
+        g.fillRect (level.withHeight (1.5f));
+    }
+    if (on)
+    {
+        g.setColour (rising.withAlpha (0.8f));
+        g.drawRoundedRectangle (area.reduced (0.75f), 14.0f, 1.5f);
+    }
+
+    const auto c = area.getCentre().translated (0.0f, -11.0f);
+    juce::Path p;
+    const auto plot = [&] (auto&& y)
+    {
+        for (int x = -16; x <= 16; ++x)
+            x == -16 ? p.startNewSubPath (c.x - 16.0f, c.y + y (-16.0f)) : p.lineTo (c.x + (float) x, c.y + y ((float) x));
     };
 
-    bool filled = false;
     switch (icon)
     {
-        case Icon::play:
-            filled = true;
-            if (showsStop)
-                p.addRoundedRectangle (c.x - 8.0f, c.y - 8.0f, 16.0f, 16.0f, 2.0f);
-            else
-                p.addTriangle (c.x - 7.0f, c.y - 11.0f, c.x - 7.0f, c.y + 11.0f, c.x + 12.0f, c.y);
+        case Icon::pitch: // a wave that speeds up
+            plot ([] (float x) { const auto t = (x + 16.0f) / 32.0f; return -7.0f * std::sin (t * t * 19.0f); });
             break;
-        case Icon::loop:
-        {
-            constexpr auto end = 5.7f;
-            p.addCentredArc (c.x, c.y, 11.0f, 11.0f, 0.0f, 0.6f, end, true);
-            const auto tip = c.getPointOnCircumference (11.0f, end);
-            const auto back = end - juce::MathConstants<float>::halfPi;
-            p.startNewSubPath (tip.getPointOnCircumference (7.0f, back - 0.75f));
-            p.lineTo (tip);
-            p.lineTo (tip.getPointOnCircumference (7.0f, back + 0.75f));
-        }
+        case Icon::filter: // a resonant cutoff
+            plot ([] (float x) { return x < 0.0f ? -1.0f : x < 6.0f ? -1.0f - x * 1.1f : juce::jmin (8.0f, -7.6f + (x - 6.0f) * 1.9f); });
             break;
         case Icon::phone: // a narrow band
-            plot (18.0f, [] (float x) { return std::abs (x) < 7.0f ? -7.0f : std::abs (x) > 12.0f ? 7.0f
-                                                              : -7.0f + 14.0f * (std::abs (x) - 7.0f) / 5.0f; });
+            plot ([] (float x) { const auto a = std::abs (x); return a < 6.0f ? -7.0f : a > 11.0f ? 7.0f : -7.0f + 14.0f * (a - 6.0f) / 5.0f; });
             break;
         case Icon::chorus: // two drifting voices
-            plot (18.0f, [] (float x) { return 6.0f * std::sin (x * 0.26f); });
-            plot (18.0f, [] (float x) { return 6.0f * std::sin (x * 0.26f + 1.3f); });
+            plot ([] (float x) { return 6.0f * std::sin (x * 0.28f); });
+            plot ([] (float x) { return 6.0f * std::sin (x * 0.28f + 1.3f); });
             break;
         case Icon::drive: // a clipped wave
-            plot (18.0f, [] (float x) { return juce::jlimit (-7.0f, 7.0f, 15.0f * std::sin (x * 0.35f)); });
+            plot ([] (float x) { return juce::jlimit (-7.0f, 7.0f, 15.0f * std::sin (x * 0.38f)); });
             break;
         case Icon::tremolo: // pulses
             for (int i = 0; i < 7; ++i)
             {
                 const auto h = i % 2 == 0 ? 8.0f : 2.5f;
-                p.startNewSubPath (c.x - 18.0f + (float) i * 6.0f, c.y - h);
-                p.lineTo (c.x - 18.0f + (float) i * 6.0f, c.y + h);
+                p.startNewSubPath (c.x - 15.0f + (float) i * 5.0f, c.y - h);
+                p.lineTo (c.x - 15.0f + (float) i * 5.0f, c.y + h);
             }
             break;
     }
+    g.setColour (chalk);
+    g.strokePath (p, { 2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded });
 
-    if (filled)
-        g.fillPath (p);
-    else
-        g.strokePath (p, { 2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded });
-
-    if (labelled)
-    {
-        g.setFont (font (13.0f, true));
-        g.drawText (getName(), getLocalBounds().removeFromBottom (26), juce::Justification::centredTop);
-    }
+    g.setFont (font (13.0f, true));
+    g.drawText (isMouseButtonDown() ? juce::String (juce::roundToInt (amount * 100.0f)) + "%" : getName(),
+                getLocalBounds().removeFromBottom (26), juce::Justification::centredTop);
 }
 
 //==============================================================================
@@ -255,6 +324,9 @@ void RiserDragSource::mouseDrag (const juce::MouseEvent& e)
         juce::DragAndDropContainer::performExternalDragDropOfFiles (
             { file.getFullPathName() }, false, this,
             [safe = juce::Component::SafePointer<RiserDragSource> (this)] { if (safe != nullptr) safe->dragging = false; });
+
+    // The project is about to hold its own copy, so stop playing it automatically as well.
+    processor.parameters.getParameter ("auto")->setValueNotifyingHost (0.0f);
 }
 
 void DragPill::paint (juce::Graphics& g)
@@ -416,7 +488,7 @@ Vocal08Editor::Vocal08Editor (Vocal08Processor& p) : AudioProcessorEditor (p), p
     setLookAndFeel (&look);
 
     for (auto* c : std::initializer_list<juce::Component*> { &ring, &dragPill, &sourceView, &length, &listen, &loop, &capture, &open,
-                                                             &vox, &inst, &phone, &chorus, &drive, &tremolo, &presets })
+                                                             &vox, &inst, &autoPlace, &presets })
         addAndMakeVisible (c);
 
     length.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
@@ -431,13 +503,17 @@ Vocal08Editor::Vocal08Editor (Vocal08Processor& p) : AudioProcessorEditor (p), p
     vox.setToggleState (true, juce::dontSendNotification);
     instAttachment = std::make_unique<ButtonAttachment> (processor.parameters, "mode", inst);
 
-    const std::pair<IconButton*, const char*> effects[] { { &phone, "phone" }, { &chorus, "chorus" },
-                                                                { &drive, "drive" }, { &tremolo, "tremolo" } };
-    for (const auto& [button, id] : effects)
+    for (size_t i = 0; i < effects.size(); ++i)
     {
-        button->setClickingTogglesState (true);
-        effectAttachments.add (new ButtonAttachment (processor.parameters, id, *button));
+        addAndMakeVisible (effects[i]);
+        effectAttachments.add (new juce::AudioProcessorValueTreeState::SliderAttachment (processor.parameters, effectIds[i], effects[i]));
     }
+
+    autoPlace.getProperties().set ("pill", true);
+    autoPlace.setClickingTogglesState (true);
+    autoPlace.setTooltip ("Plays the riser by itself, right before the vocal you captured");
+    autoAttachment = std::make_unique<ButtonAttachment> (processor.parameters, "auto", autoPlace);
+    autoPlace.setEnabled (processor.canAutoPlace());
 
     loop.setClickingTogglesState (true);
     loop.setToggleState (processor.loop, juce::dontSendNotification);
@@ -447,20 +523,11 @@ Vocal08Editor::Vocal08Editor (Vocal08Processor& p) : AudioProcessorEditor (p), p
     listen.setEnabled (processor.getRiser() != nullptr);
     listen.setTooltip ("Listen to the riser");
     loop.setTooltip ("Loop the preview");
-    capture.setTooltip ("Records this track while your project plays. Click again to stop.");
+    capture.setTooltip ("Records this track while your project plays, and stops when it stops");
     capture.onClick = [this]
     {
-        if (processor.isCapturing())
-        {
-            processor.stopCapture();
-            status = processor.getSource().empty() ? "Nothing was heard on this track" : juce::String();
-            sourceView.resetZoom();
-        }
-        else
-        {
-            status.clear();
-            processor.startCapture();
-        }
+        status.clear();
+        processor.isCapturing() ? processor.stopCapture() : processor.startCapture();
         repaint();
     };
 
@@ -494,12 +561,9 @@ void Vocal08Editor::applyPreset (int index)
 {
     if (! juce::isPositiveAndBelow (index, juce::numElementsInArray (presetList)))
         return;
-    int bit = 1;
-    for (const auto* id : { "mode", "phone", "chorus", "drive", "tremolo" })
-    {
-        setParameter (id, (presetList[index].flags & bit) != 0 ? 1.0f : 0.0f);
-        bit <<= 1;
-    }
+    setParameter ("mode", presetList[index].instrument ? 1.0f : 0.0f);
+    for (size_t i = 0; i < effectIds.size(); ++i)
+        setParameter (effectIds[i], presetList[index].amounts[i]);
 }
 
 void Vocal08Editor::changeListenerCallback (juce::ChangeBroadcaster*)
@@ -513,7 +577,18 @@ void Vocal08Editor::timerCallback()
     listen.setShowsStop (processor.isPreviewing());
     listen.setEnabled (processor.getRiser() != nullptr);
     capture.setToggleState (processor.isCapturing(), juce::dontSendNotification);
-    capture.setButtonText (processor.isCapturing() ? "STOP " + juce::String (processor.getCapturedSeconds(), 1) : "CAPTURE");
+    capture.setButtonText (! processor.isCapturing() ? juce::String ("CAPTURE")
+                           : processor.isWaitingForPlayback() ? juce::String ("PRESS PLAY")
+                           : "STOP " + juce::String (processor.getCapturedSeconds(), 1));
+    autoPlace.setEnabled (processor.canAutoPlace());
+
+    if (std::exchange (wasCapturing, processor.isCapturing()) && ! processor.isCapturing())
+    {
+        if (processor.getCapturedSeconds() > 0.0 && ! processor.getSourceName().startsWith ("Capture"))
+            status = "Nothing was heard on this track";
+        sourceView.resetZoom();
+        repaint();
+    }
     ring.advance();
 
     if (! juce::approximatelyEqual (std::exchange (shownBpm, processor.getBpm()), processor.getBpm()))
@@ -577,12 +652,19 @@ void Vocal08Editor::paint (juce::Graphics& g)
     g.setFont (font (13.0f));
     g.drawText ("BPM", 460, 100, 76, 16, juce::Justification::centredRight);
 
-    const auto label = status.isNotEmpty() ? status
-                     : processor.getSource().empty() ? juce::String ("Drop a file, open one, or capture this track")
-                     : processor.getSourceName() + "  /  click to set the start, scroll to zoom";
+    const auto label = status.isNotEmpty() ? status : describeSource();
     g.setColour (status.isNotEmpty() ? impact : muted);
     g.setFont (font (14.0f));
     g.drawFittedText (label, 24, 562, getWidth() - 48, 18, juce::Justification::centredLeft, 1);
+}
+
+juce::String Vocal08Editor::describeSource() const
+{
+    if (processor.getSource().empty())
+        return "Drop a file, open one, or capture this track";
+    if (processor.canAutoPlace())
+        return "Vocal comes in at bar " + juce::String (processor.getVocalBar()) + "  /  click to move the start, scroll to zoom";
+    return processor.getSourceName() + "  /  click to set the start, scroll to zoom";
 }
 
 void Vocal08Editor::paintOverChildren (juce::Graphics& g)
@@ -623,15 +705,16 @@ void Vocal08Editor::resized()
     inst.setBounds (24, 116, 64, 32);
     listen.setBounds (24, 436, 64, 64);
     loop.setBounds (472, 436, 64, 64);
-    dragPill.setBounds (170, 510, 220, 38);
+    dragPill.setBounds (96, 510, 180, 38);
+    autoPlace.setBounds (284, 510, 180, 38);
     sourceView.setBounds (24, 584, 320, 48);
     open.setBounds (352, 584, 76, 48);
     capture.setBounds (436, 584, 100, 48);
 
     int x = 24;
-    for (auto* effect : { &phone, &chorus, &drive, &tremolo })
+    for (auto& effect : effects)
     {
-        effect->setBounds (x, 648, 122, 70);
-        x += 130;
+        effect.setBounds (x, 648, 78, 70);
+        x += 87;
     }
 }

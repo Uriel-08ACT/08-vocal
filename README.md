@@ -6,10 +6,11 @@ VST3 for Windows and macOS (FL Studio, Ableton Live, Cubase, Studio One, Reaper)
 ## Use
 
 1. Put **08 Vocal** on the vocal's mixer track.
-2. Get the vocal in: drop an audio file on the window, use **OPEN**, or press **CAPTURE** while the project plays and press it again to stop.
-3. Click the waveform strip to choose the phrase. Scroll to zoom.
-4. Turn the knob for length, pick **VOX** or **INST**, add effects, and press play.
-5. Drag the glowing ring, or **DRAG TO PROJECT**, into the project so that it ends where the vocal starts.
+2. Press **CAPTURE**, play the song through the vocal's entry, and stop. The riser is now ready, and **AUTO PLACE** plays it right before the vocal every time.
+3. Turn the dial for length, pick **VOX** or **INST**, and set the effects: click to switch, drag up or down for the amount.
+4. To use it as a clip instead, drag the glowing ring, or **DRAG TO PROJECT**, into the project so that it ends where the vocal starts. This turns AUTO PLACE off, so you do not hear it twice.
+
+You can also drop in an audio file or use **OPEN**. Click the waveform strip to choose the phrase, and scroll to zoom. Files have no position in the song, so AUTO PLACE needs a capture. If you move the vocal in the project, capture it again.
 
 Exports and captures are saved in `Documents/08 Vocal`. Projects refer to those files, so keep them.
 

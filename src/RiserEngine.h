@@ -37,10 +37,14 @@ struct Settings
     double bpm = 120.0;
     double beats = 2.0;        // riser length in quarter notes
     bool instrument = false;   // false: vocal texture, true: smooth wash
-    bool phone = false;
-    bool chorus = false;
-    bool drive = false;
-    bool tremolo = false;
+
+    // Effect amounts, 0 (off) to 1.
+    float pitch = 0.0f;        // glide up into the vocal's own pitch, from up to two octaves below
+    float filter = 0.0f;       // low-pass that opens towards the vocal
+    float phone = 0.0f;
+    float chorus = 0.0f;
+    float drive = 0.0f;
+    float tremolo = 0.0f;
 };
 
 inline std::size_t lengthInSamples (const Settings& s)
@@ -186,29 +190,79 @@ inline void normalise (Stereo& audio, float target)
     forEachChannel (audio, [g = target / p] (auto& ch, int) { for (auto& x : ch) x *= g; });
 }
 
-inline void applyPhone (Stereo& audio, double rate)
+/** Glides from `amount` * 24 semitones below up to the original pitch at the very end.
+    Reads backwards from the end, never faster than real time, so the audio always suffices. */
+inline void applyPitchRise (Stereo& audio, float amount)
 {
-    forEachChannel (audio, [rate] (auto& ch, int)
+    const auto n = audio.size();
+    forEachChannel (audio, [=] (auto& ch, int)
+    {
+        const auto in = ch;
+        const auto at = [&] (std::size_t i) { return in[std::min (i, n - 1)]; };
+        double position = (double) (n - 1);
+        for (std::size_t i = n; i-- > 0;)
+        {
+            const auto whole = (std::size_t) position;
+            const float t = (float) (position - (double) whole);
+            const float a = at (whole > 0 ? whole - 1 : 0), b = at (whole), c = at (whole + 1), d = at (whole + 2);
+            ch[i] = b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d + t * (3.0f * (b - c) + d - a)));
+            const double progress = (double) i / (double) n;
+            position = std::max (0.0, position - std::pow (2.0, -2.0 * amount * (1.0 - progress)));
+        }
+    });
+}
+
+/** Resonant low-pass whose cutoff climbs exponentially to fully open at the end. */
+inline void applyFilterRise (Stereo& audio, double rate, float amount)
+{
+    const auto n = audio.size();
+    const double open = std::min (18000.0, rate * 0.42);
+    forEachChannel (audio, [=] (auto& ch, int)
+    {
+        constexpr double k = 0.9;
+        double g = 0.0, s1 = 0.0, s2 = 0.0;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (i % 16 == 0)
+            {
+                const double closed = amount * (1.0 - (double) i / (double) n);
+                g = std::tan (pi * open * std::pow (120.0 / open, closed) / rate);
+            }
+            const double high = (ch[i] - (g + k) * s1 - s2) / (1.0 + g * (g + k));
+            const double band = g * high + s1;
+            const double low = g * band + s2;
+            s1 = g * high + band;
+            s2 = g * band + low;
+            ch[i] = (float) low;
+        }
+    });
+}
+
+inline void applyPhone (Stereo& audio, double rate, float amount)
+{
+    forEachChannel (audio, [=] (auto& ch, int)
     {
         std::array<Biquad, 4> filters { Biquad::highPass (rate, 450), Biquad::highPass (rate, 450),
                                         Biquad::lowPass (rate, 3000), Biquad::lowPass (rate, 3000) };
         for (auto& x : ch)
         {
+            float wet = x;
             for (auto& f : filters)
-                x = f.process (x);
-            x = std::tanh (x * 2.0f) * 0.7f;
+                wet = f.process (wet);
+            x += amount * (std::tanh (wet * 2.0f) * 0.7f - x);
         }
     });
 }
 
-inline void applyDrive (Stereo& audio)
+inline void applyDrive (Stereo& audio, float amount)
 {
-    forEachChannel (audio, [] (auto& ch, int) { for (auto& x : ch) x = std::tanh (x * 5.0f); });
+    const float gain = 1.0f + 9.0f * amount;
+    forEachChannel (audio, [gain] (auto& ch, int) { for (auto& x : ch) x = std::tanh (x * gain); });
 }
 
-inline void applyChorus (Stereo& audio, double rate)
+inline void applyChorus (Stereo& audio, double rate, float amount)
 {
-    forEachChannel (audio, [rate] (auto& ch, int channel)
+    forEachChannel (audio, [=] (auto& ch, int channel)
     {
         const auto dry = ch;
         for (std::size_t i = 0; i < ch.size(); ++i)
@@ -224,7 +278,7 @@ inline void applyChorus (Stereo& audio, double rate)
                 const float frac = (float) (at - (double) whole);
                 wet += dry[whole] + frac * (dry[whole + 1] - dry[whole]);
             }
-            ch[i] = 0.6f * dry[i] + 0.45f * wet;
+            ch[i] = (1.0f - 0.45f * amount) * dry[i] + 0.65f * amount * wet;
         }
     });
 }
@@ -239,7 +293,7 @@ inline void applyTremolo (Stereo& audio, const Settings& s)
         for (std::size_t i = 0; i < n; ++i)
         {
             const double lfo = 0.5 + 0.5 * std::cos (2.0 * pi * (double) (n - i) / samplesPerPulse);
-            ch[i] *= (float) (1.0 - 0.85 * (1.0 - lfo));
+            ch[i] *= (float) (1.0 - s.tremolo * (1.0 - lfo));
         }
     });
 }
@@ -309,10 +363,12 @@ inline Stereo render (const Stereo& source, std::size_t start, const Settings& s
         }
     }
 
-    if (s.phone)   detail::applyPhone (out, s.sampleRate);
-    if (s.drive)   detail::applyDrive (out);
-    if (s.chorus)  detail::applyChorus (out, s.sampleRate);
-    if (s.tremolo) detail::applyTremolo (out, s);
+    if (s.pitch > 0.0f)   detail::applyPitchRise (out, s.pitch);
+    if (s.filter > 0.0f)  detail::applyFilterRise (out, s.sampleRate, s.filter);
+    if (s.phone > 0.0f)   detail::applyPhone (out, s.sampleRate, s.phone);
+    if (s.drive > 0.0f)   detail::applyDrive (out, s.drive);
+    if (s.chorus > 0.0f)  detail::applyChorus (out, s.sampleRate, s.chorus);
+    if (s.tremolo > 0.0f) detail::applyTremolo (out, s);
 
     detail::applyEnvelope (out, s);
     detail::normalise (out, 0.7f);

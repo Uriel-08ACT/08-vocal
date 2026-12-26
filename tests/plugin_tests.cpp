@@ -31,6 +31,42 @@ static juce::AudioBuffer<float> makePhrase (double rate)
     return b;
 }
 
+/** A host transport at 120 BPM that the test moves by hand. */
+struct FakeTransport final : juce::AudioPlayHead
+{
+    juce::Optional<PositionInfo> getPosition() const override
+    {
+        PositionInfo info;
+        info.setBpm (120.0);
+        info.setTimeSignature (TimeSignature { 4, 4 });
+        info.setPpqPosition (ppq);
+        info.setIsPlaying (playing);
+        return info;
+    }
+
+    void advance (int samples) { ppq += samples / 44100.0 * 2.0; }
+
+    double ppq = 0.0;
+    bool playing = false;
+};
+
+/** Presses at the middle of a component, moves up by `dragUp` pixels and lets go. */
+static void press (juce::Component& c, float dragUp)
+{
+    const auto from = c.getLocalBounds().toFloat().getCentre();
+    const auto to = from.translated (0.0f, -dragUp);
+    const auto now = juce::Time::getCurrentTime();
+    const auto event = [&] (juce::Point<float> at, bool dragged)
+    {
+        return juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(), at, juce::ModifierKeys::leftButtonModifier,
+                                 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, &c, &c, now, from, now, 1, dragged);
+    };
+    c.mouseDown (event (from, false));
+    if (dragUp > 0.0f)
+        c.mouseDrag (event (to, true));
+    c.mouseUp (event (to, dragUp > 0.0f));
+}
+
 static void screenshot (juce::Component& c, const juce::File& file)
 {
     file.deleteFile();
@@ -60,6 +96,7 @@ int main (int argc, char** argv)
     plugin->prepareToPlay (44100.0, 512);
     std::unique_ptr<juce::AudioProcessorEditor> editor (plugin->createEditor());
     juce::MidiBuffer midi;
+    FakeTransport transport;
     juce::AudioBuffer<float> block (2, 512);
     block.clear();
 
@@ -67,6 +104,23 @@ int main (int argc, char** argv)
         screenshot (*editor, shots.getChildFile ("empty.png"));
     check (! plugin->loadSource (juce::File::getCurrentWorkingDirectory().getChildFile ("missing.wav")), "missing file is rejected");
     check (plugin->loadSource (temp.getFile()), "loads a wav");
+
+    for (auto* child : editor->getChildren())
+        if (auto* tile = dynamic_cast<EffectTile*> (child); tile != nullptr && tile->getName() == "PHONE")
+        {
+            const auto amount = [&] { return plugin->parameters.getRawParameterValue ("phone")->load(); };
+            press (*tile, 0.0f);
+            check (std::abs (amount() - 0.6f) < 0.01f, "clicking an effect switches it on");
+            press (*tile, 15.0f);
+            const auto dragged = amount();
+            check (dragged > 0.65f && dragged < 1.0f, "dragging up adds more of it");
+            press (*tile, 0.0f);
+            check (amount() < 0.001f, "clicking again switches it off");
+            press (*tile, 0.0f);
+            check (std::abs (amount() - dragged) < 0.01f, "and back on at the same amount");
+            press (*tile, 0.0f);
+        }
+
     plugin->parameters.getParameter ("drive")->setValueNotifyingHost (1.0f);
 
     wait (400, [&]
@@ -111,25 +165,88 @@ int main (int argc, char** argv)
         restored->prepareToPlay (44100.0, 512);
         restored->setStateInformation (state.getData(), (int) state.getSize());
 
+        // Capture arms while stopped, records from beat 10 and ends when the host loops back.
+        plugin->setPlayHead (&transport);
         plugin->startCapture();
+        plugin->processBlock (block, midi);
+        check (plugin->isWaitingForPlayback(), "capture waits for the host to play");
+        transport.playing = true;
+        transport.ppq = 10.0;
         for (int at = 0; at + 512 <= phrase.getNumSamples(); at += 512)
         {
             for (int ch = 0; ch < 2; ++ch)
                 block.copyFrom (ch, 0, phrase, ch, at, 512);
             plugin->processBlock (block, midi);
+            transport.advance (512);
         }
-        plugin->stopCapture();
-        check (plugin->getSourceName().startsWith ("Capture"), "capture becomes the source");
-        created.push_back (Vocal08Processor::getFolder ("Captures").getChildFile (plugin->getSourceName() + ".wav"));
+        transport.ppq = 4.0;
+        plugin->processBlock (block, midi);
 
-        wait (400, [&]
+        wait (500, [&]
         {
-            check (plugin->getRiser() != nullptr, "capture renders a riser");
+            check (! plugin->isCapturing() && plugin->getSourceName().startsWith ("Capture"), "capture ends at the loop and becomes the source");
+            created.push_back (Vocal08Processor::getFolder ("Captures").getChildFile (plugin->getSourceName() + ".wav"));
             check (restored->getRiser() != nullptr && std::abs (restored->getStartSeconds() - 1.5) < 1e-6
                        && restored->parameters.getRawParameterValue ("drive")->load() > 0.5f, "project state restores");
-            if (shots != juce::File())
-                screenshot (*editor, shots.getChildFile ("captured.png"));
-            juce::MessageManager::getInstance()->stopDispatchLoop();
+
+            // The phrase holds 48000 samples of silence, so the vocal enters 48000 samples after beat 10.
+            const auto captured = plugin->getRiser();
+            check (captured != nullptr && plugin->canAutoPlace() && plugin->getVocalBar() == 4, "knows where the vocal comes in");
+            const auto expectedEnd = 10.0 / 2.0 * 44100.0 + 48000.0;
+            const auto play = [&] (Vocal08Processor& p, double fromPpq)
+            {
+                p.setPlayHead (&transport);
+                transport.ppq = fromPpq;
+                std::vector<float> out;
+                while (transport.ppq < 14.0)
+                {
+                    block.clear();
+                    p.processBlock (block, midi);
+                    out.insert (out.end(), block.getReadPointer (0), block.getReadPointer (0) + 512);
+                    transport.advance (512);
+                }
+                return out;
+            };
+            const auto matches = [captured, expectedEnd] (const std::vector<float>& out, double fromPpq)
+            {
+                // Find the exact offset near the expected one, then require every sample to match.
+                const auto nominal = (int) std::llround (expectedEnd - (double) captured->size() - fromPpq * 22050.0);
+                for (int offset = nominal - 5; offset <= nominal + 20; ++offset)
+                {
+                    bool same = true;
+                    for (int i = 0; same && i < (int) out.size(); ++i)
+                    {
+                        const auto inside = i >= offset && i < offset + (int) captured->size();
+                        same = std::abs (out[(size_t) i] - (inside ? captured->left[(size_t) (i - offset)] : 0.0f)) < 1.0e-6f;
+                    }
+                    if (same)
+                        return true;
+                }
+                return false;
+            };
+            check (matches (play (*plugin, 6.0), 6.0), "auto place plays the riser right up to the vocal");
+            check (matches (play (*plugin, 11.013), 11.013), "auto place works when playback starts inside the riser");
+
+            juce::MemoryBlock placedState;
+            plugin->getStateInformation (placedState);
+            restored->setStateInformation (placedState.getData(), (int) placedState.getSize());
+            wait (400, [&, play, matches]
+            {
+                check (matches (play (*restored, 6.0), 6.0), "auto place survives saving and reopening");
+                plugin->parameters.getParameter ("auto")->setValueNotifyingHost (0.0f);
+                const auto silent = play (*plugin, 6.0);
+                check (std::all_of (silent.begin(), silent.end(), [] (float x) { return std::abs (x) < 1.0e-9f; }), "auto place can be switched off");
+                plugin->parameters.getParameter ("auto")->setValueNotifyingHost (1.0f);
+                plugin->parameters.getParameter ("pitch")->setValueNotifyingHost (0.5f);
+                plugin->parameters.getParameter ("filter")->setValueNotifyingHost (0.8f);
+                plugin->parameters.getParameter ("chorus")->setValueNotifyingHost (0.35f);
+                wait (1000, [&]
+                {
+                    if (shots != juce::File())
+                        screenshot (*editor, shots.getChildFile ("captured.png"));
+                    juce::MessageManager::getInstance()->stopDispatchLoop();
+                });
+            });
         });
         });
     });

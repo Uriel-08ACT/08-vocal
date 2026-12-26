@@ -66,18 +66,35 @@ public:
     void paint (juce::Graphics&) override;
 };
 
-/** A button drawn as an icon, optionally with its name underneath. */
+/** Click to switch an effect on or off, drag up or down to set how much of it there is. */
+class EffectTile final : public juce::Slider
+{
+public:
+    enum class Icon { pitch, filter, phone, chorus, drive, tremolo };
+    EffectTile (const juce::String& name, Icon);
+    void paint (juce::Graphics&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override {} // two clicks, not a reset
+    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+    void mouseExit (const juce::MouseEvent&) override { repaint(); }
+
+private:
+    Icon icon;
+    double lastAmount = 0.6;
+};
+
+/** A round button drawn as an icon. */
 class IconButton final : public juce::Button
 {
 public:
-    enum class Icon { play, loop, phone, chorus, drive, tremolo };
-    IconButton (const juce::String& name, Icon i, bool showLabel) : juce::Button (name), icon (i), labelled (showLabel) {}
+    enum class Icon { play, loop };
+    IconButton (const juce::String& name, Icon i) : juce::Button (name), icon (i) {}
     void setShowsStop (bool s) { if (std::exchange (showsStop, s) != s) repaint(); }
     void paintButton (juce::Graphics&, bool over, bool down) override;
 
 private:
     Icon icon;
-    bool labelled, showsStop = false;
+    bool showsStop = false;
 };
 
 /** The source audio. Click to choose where the phrase starts, scroll to zoom. */
@@ -122,6 +139,7 @@ private:
     void load (const juce::File&);
     void browse();
     void applyPreset (int);
+    juce::String describeSource() const;
     void setParameter (const char* id, float normalised);
 
     Vocal08Processor& processor;
@@ -131,21 +149,23 @@ private:
     DragPill dragPill { processor };
     SourceView sourceView { processor };
     juce::Slider length;
-    IconButton listen { "Listen", IconButton::Icon::play, false }, loop { "Loop", IconButton::Icon::loop, false };
+    IconButton listen { "Listen", IconButton::Icon::play }, loop { "Loop", IconButton::Icon::loop };
     juce::TextButton capture { "CAPTURE" }, open { "OPEN" };
     juce::TextButton vox { "VOX" }, inst { "INST" };
-    IconButton phone { "PHONE", IconButton::Icon::phone, true }, chorus { "CHORUS", IconButton::Icon::chorus, true };
-    IconButton drive { "DRIVE", IconButton::Icon::drive, true }, tremolo { "TREMOLO", IconButton::Icon::tremolo, true };
+    juce::TextButton autoPlace { "AUTO PLACE" };
+    std::array<EffectTile, effectIds.size()> effects {{
+        { "PITCH", EffectTile::Icon::pitch }, { "FILTER", EffectTile::Icon::filter }, { "PHONE", EffectTile::Icon::phone },
+        { "CHORUS", EffectTile::Icon::chorus }, { "DRIVE", EffectTile::Icon::drive }, { "TREMOLO", EffectTile::Icon::tremolo } }};
     juce::ComboBox presets;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> lengthAttachment;
-    std::unique_ptr<ButtonAttachment> instAttachment;
-    juce::OwnedArray<ButtonAttachment> effectAttachments;
+    std::unique_ptr<ButtonAttachment> instAttachment, autoAttachment;
+    juce::OwnedArray<juce::AudioProcessorValueTreeState::SliderAttachment> effectAttachments;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::TooltipWindow tooltips { this };
     juce::Image background;
     double shownBpm = 0.0;
     juce::String status;
-    bool dropHover = false;
+    bool dropHover = false, wasCapturing = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Vocal08Editor)
 };
