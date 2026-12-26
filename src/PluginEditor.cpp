@@ -1,18 +1,63 @@
 #include "PluginEditor.h"
 
+#include <BinaryData.h>
+
+Vocal08Fonts::Vocal08Fonts()
+    : medium (juce::Typeface::createSystemTypefaceFor (BinaryData::ChakraPetchMedium_ttf, BinaryData::ChakraPetchMedium_ttfSize)),
+      bold (juce::Typeface::createSystemTypefaceFor (BinaryData::ChakraPetchBold_ttf, BinaryData::ChakraPetchBold_ttfSize))
+{
+}
+
 namespace
 {
-const juce::Colour ink { 0xff101312 }, panel { 0xff1a1f1d }, line { 0xff323a37 };
-const juce::Colour chalk { 0xffeef2ec }, muted { 0xff93a09a }, accent { 0xffff7a45 };
+const juce::Colour ink { 0xff05080c }, glass { 0xffbfe9ff }, chalk { 0xfff1f8fb }, muted { 0xff8fa5b2 };
+const juce::Colour quiet { 0xff1f6f8b }, rising { 0xff4df0d0 }, impact { 0xffffb36b };
 
 juce::Font font (float height, bool bold = false)
 {
-    return juce::Font (juce::FontOptions (height, bold ? juce::Font::bold : juce::Font::plain));
+    const juce::SharedResourcePointer<Vocal08Fonts> fonts;
+    return juce::Font (juce::FontOptions (bold ? fonts->bold : fonts->medium).withHeight (height));
+}
+
+/** Colour of the riser at a point in time: cold and dark first, hot at the vocal. */
+juce::Colour heat (float progress)
+{
+    return progress < 0.6f ? quiet.interpolatedWith (rising, progress / 0.6f)
+                           : rising.interpolatedWith (impact, (progress - 0.6f) / 0.4f);
+}
+
+void drawGlass (juce::Graphics& g, juce::Rectangle<float> area, float corner, float strength)
+{
+    g.setGradientFill ({ glass.withAlpha (0.10f * strength), area.getTopLeft(),
+                         glass.withAlpha (0.03f * strength), area.getBottomLeft(), false });
+    g.fillRoundedRectangle (area, corner);
+    g.setGradientFill ({ glass.withAlpha (0.34f * strength), area.getTopLeft(),
+                         glass.withAlpha (0.10f * strength), area.getBottomLeft(), false });
+    g.drawRoundedRectangle (area.reduced (0.5f), corner, 1.0f);
+}
+
+void drawLit (juce::Graphics& g, juce::Rectangle<float> area, float corner)
+{
+    g.setColour (rising.withAlpha (0.16f));
+    g.fillRoundedRectangle (area, corner);
+    g.setColour (rising);
+    g.drawRoundedRectangle (area.reduced (0.75f), corner, 1.5f);
 }
 
 struct Preset { const char* name; int flags; }; // bits: inst, phone, chorus, drive, tremolo
 constexpr Preset presetList[] { { "Clean Pull", 0 }, { "Wide Air", 1 | 4 }, { "Old Radio", 2 | 8 },
                                 { "Dirty Lift", 8 | 4 }, { "Pulse In", 16 | 4 }, { "Soft Wash", 1 } };
+
+float peakBetween (const riser::Stereo& audio, double from, double to)
+{
+    const auto first = (size_t) from;
+    const auto last = juce::jmin (audio.size(), (size_t) to + 1);
+    const auto stride = juce::jmax ((size_t) 1, (last > first ? last - first : 0) / 256);
+    float peak = 0.0f;
+    for (auto n = first; n < last; n += stride)
+        peak = juce::jmax (peak, std::abs (audio.left[n]), std::abs (audio.right[n]));
+    return juce::jmin (1.0f, peak);
+}
 
 void drawWave (juce::Graphics& g, juce::Rectangle<float> area, const riser::Stereo& audio,
                double from, double to, juce::Colour colour)
@@ -22,13 +67,7 @@ void drawWave (juce::Graphics& g, juce::Rectangle<float> area, const riser::Ster
     g.setColour (colour);
     for (int i = 0; i < columns; ++i)
     {
-        const auto first = (size_t) (from + i * step);
-        const auto last = juce::jmin (audio.size(), (size_t) (from + (i + 1) * step) + 1);
-        const auto stride = juce::jmax ((size_t) 1, (last > first ? last - first : 0) / 256);
-        float peak = 0.0f;
-        for (auto n = first; n < last; n += stride)
-            peak = juce::jmax (peak, std::abs (audio.left[n]), std::abs (audio.right[n]));
-        const auto h = juce::jmax (1.5f, juce::jmin (1.0f, peak) * area.getHeight());
+        const auto h = juce::jmax (1.5f, peakBetween (audio, from + i * step, from + (i + 1) * step) * area.getHeight());
         g.fillRoundedRectangle (area.getX() + (float) i * 3.0f, area.getCentreY() - h * 0.5f, 2.0f, h, 1.0f);
     }
 }
@@ -37,99 +76,175 @@ void drawWave (juce::Graphics& g, juce::Rectangle<float> area, const riser::Ster
 //==============================================================================
 Vocal08Look::Vocal08Look()
 {
-    setColour (juce::ComboBox::backgroundColourId, panel);
-    setColour (juce::ComboBox::outlineColourId, line);
     setColour (juce::ComboBox::textColourId, chalk);
-    setColour (juce::ComboBox::arrowColourId, muted);
-    setColour (juce::PopupMenu::backgroundColourId, panel);
+    setColour (juce::PopupMenu::backgroundColourId, juce::Colour (0xff0d151c));
     setColour (juce::PopupMenu::textColourId, chalk);
-    setColour (juce::PopupMenu::highlightedBackgroundColourId, accent);
+    setColour (juce::PopupMenu::highlightedBackgroundColourId, rising);
     setColour (juce::PopupMenu::highlightedTextColourId, ink);
+    setColour (juce::TooltipWindow::backgroundColourId, juce::Colour (0xff0d151c));
+    setColour (juce::TooltipWindow::textColourId, chalk);
+}
+
+juce::Font Vocal08Look::getComboBoxFont (juce::ComboBox&) { return font (15.0f); }
+juce::Font Vocal08Look::getPopupMenuFont() { return font (16.0f); }
+
+void Vocal08Look::drawComboBox (juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox&)
+{
+    drawGlass (g, juce::Rectangle<int> (w, h).toFloat(), (float) h * 0.5f, 1.0f);
+    juce::Path arrow;
+    const auto x = (float) w - 19.0f, y = (float) h * 0.5f;
+    arrow.startNewSubPath (x - 4.0f, y - 2.0f);
+    arrow.lineTo (x, y + 2.0f);
+    arrow.lineTo (x + 4.0f, y - 2.0f);
+    g.setColour (muted);
+    g.strokePath (arrow, juce::PathStrokeType (1.5f));
+}
+
+void Vocal08Look::positionComboBoxText (juce::ComboBox& box, juce::Label& label)
+{
+    label.setBounds (box.getLocalBounds().withTrimmedLeft (10).withTrimmedRight (30));
+    label.setFont (getComboBoxFont (box));
 }
 
 void Vocal08Look::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos,
-                                    float startAngle, float endAngle, juce::Slider&)
+                                    float startAngle, float endAngle, juce::Slider& slider)
 {
-    const auto area = juce::Rectangle<int> (x, y, w, h).toFloat().reduced (6.0f);
-    const auto size = juce::jmin (area.getWidth(), area.getHeight());
+    const auto area = juce::Rectangle<int> (x, y, w, h).toFloat().reduced (2.0f);
     const auto centre = area.getCentre();
-    const auto radius = size * 0.5f - 4.0f;
+    const auto radius = area.getWidth() * 0.5f;
     const auto angle = startAngle + pos * (endAngle - startAngle);
+    const auto lit = heat (0.35f + 0.65f * pos);
 
-    juce::Path track, value;
-    track.addCentredArc (centre.x, centre.y, radius, radius, 0.0f, startAngle, endAngle, true);
-    value.addCentredArc (centre.x, centre.y, radius, radius, 0.0f, startAngle, angle, true);
-    const juce::PathStrokeType stroke (5.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
-    g.setColour (line);
-    g.strokePath (track, stroke);
-    g.setColour (accent);
-    g.strokePath (value, stroke);
-
-    const auto body = juce::Rectangle<float> (radius * 1.68f, radius * 1.68f).withCentre (centre);
-    g.setColour (panel.brighter (0.06f));
+    // A dark lens, lit from the side the dial points to.
+    const auto body = area.reduced (13.0f);
+    const auto rim = centre.getPointOnCircumference (body.getWidth() * 0.5f, angle);
+    g.setGradientFill ({ lit.withAlpha (0.30f), rim, ink.withAlpha (0.0f), centre, true });
     g.fillEllipse (body);
-    g.setColour (line);
-    g.drawEllipse (body, 1.0f);
+    g.setGradientFill ({ glass.withAlpha (0.16f), body.getTopLeft(), glass.withAlpha (0.02f), body.getBottomRight(), false });
+    g.fillEllipse (body);
+    g.setGradientFill ({ glass.withAlpha (0.55f), body.getTopLeft(), glass.withAlpha (0.08f), body.getBottomRight(), false });
+    g.drawEllipse (body, 1.2f);
 
-    juce::Path pointer;
-    pointer.addRoundedRectangle (-2.5f, -radius * 0.74f, 5.0f, radius * 0.26f, 2.5f);
+    // One stop per length; the chosen one is lit.
+    const auto stops = juce::jmax (1, juce::roundToInt (slider.getMaximum() - slider.getMinimum()));
+    for (int i = 0; i <= stops; ++i)
+    {
+        const auto stopPos = (float) i / (float) stops;
+        const auto stop = centre.getPointOnCircumference (radius - 5.0f, startAngle + stopPos * (endAngle - startAngle));
+        const auto chosen = std::abs (stopPos - pos) < 0.01f;
+        if (chosen)
+        {
+            g.setColour (lit.withAlpha (0.25f));
+            g.fillEllipse (juce::Rectangle<float> (10.0f, 10.0f).withCentre (stop));
+        }
+        g.setColour (chosen ? lit : muted.withAlpha (0.6f));
+        g.fillEllipse (juce::Rectangle<float> (chosen ? 6.0f : 3.0f, chosen ? 6.0f : 3.0f).withCentre (stop));
+    }
+
+    const auto text = slider.getTextFromValue (slider.getValue());
+    const auto middle = body.toNearestInt();
     g.setColour (chalk);
-    g.fillPath (pointer, juce::AffineTransform::rotation (angle).translated (centre));
+    g.setFont (font (58.0f, true));
+    g.drawText (text.upToFirstOccurrenceOf (" ", false, false), middle.translated (0, -10), juce::Justification::centred);
+    g.setColour (muted);
+    g.setFont (font (16.0f));
+    g.drawText (text.fromFirstOccurrenceOf (" ", false, false), middle.translated (0, 30), juce::Justification::centred);
 }
 
 void Vocal08Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down)
 {
-    const auto area = b.getLocalBounds().toFloat().reduced (0.5f);
-    g.setColour (b.getToggleState() ? accent : panel.brighter (down ? 0.18f : over ? 0.1f : 0.0f));
-    g.fillRoundedRectangle (area, 5.0f);
-    if (! b.getToggleState())
-    {
-        g.setColour (line);
-        g.drawRoundedRectangle (area, 5.0f, 1.0f);
-    }
+    const auto area = b.getLocalBounds().toFloat();
+    if (b.getToggleState())
+        drawLit (g, area, 10.0f);
+    else
+        drawGlass (g, area, 10.0f, down ? 2.0f : over ? 1.5f : 1.0f);
 }
 
 void Vocal08Look::drawButtonText (juce::Graphics& g, juce::TextButton& b, bool, bool)
 {
-    g.setColour (b.getToggleState() ? ink : chalk);
-    g.setFont (font (13.0f, true));
+    g.setColour (b.getToggleState() ? rising : chalk);
+    g.setFont (font (14.0f, true));
     g.drawFittedText (b.getButtonText(), b.getLocalBounds().reduced (4, 0), juce::Justification::centred, 1);
 }
 
 //==============================================================================
-void RiserView::paint (juce::Graphics& g)
+void IconButton::paintButton (juce::Graphics& g, bool over, bool down)
 {
     const auto area = getLocalBounds().toFloat();
-    g.setColour (panel);
-    g.fillRoundedRectangle (area, 8.0f);
+    const auto on = getToggleState() || showsStop;
+    const auto corner = labelled ? 14.0f : area.getHeight() * 0.5f;
+    if (on)
+        drawLit (g, area, corner);
+    else
+        drawGlass (g, area, corner, down ? 2.0f : over ? 1.5f : 1.0f);
 
-    const auto audio = processor.getRiser();
-    if (audio == nullptr)
+    const auto colour = (on ? rising : chalk).withMultipliedAlpha (isEnabled() ? 1.0f : 0.35f);
+    g.setColour (colour);
+
+    const auto c = labelled ? area.getCentre().translated (0.0f, -10.0f) : area.getCentre();
+    juce::Path p;
+    const auto plot = [&] (float halfWidth, auto&& y)
     {
-        g.setColour (muted);
-        g.setFont (font (15.0f));
-        g.drawFittedText (processor.getSource().empty() ? "Drop a vocal here, or put 08 Vocal on the vocal track and hit CAPTURE"
-                                                        : "Nothing audible after the start marker",
-                          getLocalBounds().reduced (24), juce::Justification::centred, 2);
-        return;
+        for (float x = -halfWidth; x <= halfWidth; x += 1.0f)
+            x <= -halfWidth ? p.startNewSubPath (c.x + x, c.y + y (x)) : p.lineTo (c.x + x, c.y + y (x));
+    };
+
+    bool filled = false;
+    switch (icon)
+    {
+        case Icon::play:
+            filled = true;
+            if (showsStop)
+                p.addRoundedRectangle (c.x - 8.0f, c.y - 8.0f, 16.0f, 16.0f, 2.0f);
+            else
+                p.addTriangle (c.x - 7.0f, c.y - 11.0f, c.x - 7.0f, c.y + 11.0f, c.x + 12.0f, c.y);
+            break;
+        case Icon::loop:
+        {
+            constexpr auto end = 5.7f;
+            p.addCentredArc (c.x, c.y, 11.0f, 11.0f, 0.0f, 0.6f, end, true);
+            const auto tip = c.getPointOnCircumference (11.0f, end);
+            const auto back = end - juce::MathConstants<float>::halfPi;
+            p.startNewSubPath (tip.getPointOnCircumference (7.0f, back - 0.75f));
+            p.lineTo (tip);
+            p.lineTo (tip.getPointOnCircumference (7.0f, back + 0.75f));
+        }
+            break;
+        case Icon::phone: // a narrow band
+            plot (18.0f, [] (float x) { return std::abs (x) < 7.0f ? -7.0f : std::abs (x) > 12.0f ? 7.0f
+                                                              : -7.0f + 14.0f * (std::abs (x) - 7.0f) / 5.0f; });
+            break;
+        case Icon::chorus: // two drifting voices
+            plot (18.0f, [] (float x) { return 6.0f * std::sin (x * 0.26f); });
+            plot (18.0f, [] (float x) { return 6.0f * std::sin (x * 0.26f + 1.3f); });
+            break;
+        case Icon::drive: // a clipped wave
+            plot (18.0f, [] (float x) { return juce::jlimit (-7.0f, 7.0f, 15.0f * std::sin (x * 0.35f)); });
+            break;
+        case Icon::tremolo: // pulses
+            for (int i = 0; i < 7; ++i)
+            {
+                const auto h = i % 2 == 0 ? 8.0f : 2.5f;
+                p.startNewSubPath (c.x - 18.0f + (float) i * 6.0f, c.y - h);
+                p.lineTo (c.x - 18.0f + (float) i * 6.0f, c.y + h);
+            }
+            break;
     }
 
-    const auto wave = area.reduced (14.0f, 12.0f).withTrimmedBottom (18.0f);
-    drawWave (g, wave, *audio, 0.0, (double) audio->size(), accent);
+    if (filled)
+        g.fillPath (p);
+    else
+        g.strokePath (p, { 2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded });
 
-    if (processor.isPreviewing())
+    if (labelled)
     {
-        g.setColour (chalk);
-        g.fillRect (wave.getX() + wave.getWidth() * (float) processor.getPreviewPosition(), wave.getY(), 1.5f, wave.getHeight());
+        g.setFont (font (13.0f, true));
+        g.drawText (getName(), getLocalBounds().removeFromBottom (26), juce::Justification::centredTop);
     }
-
-    g.setColour (muted);
-    g.setFont (font (13.0f));
-    g.drawText ("Drag this into your project, ending where the vocal starts",
-                getLocalBounds().removeFromBottom (24), juce::Justification::centred);
 }
 
-void RiserView::mouseDrag (const juce::MouseEvent& e)
+//==============================================================================
+void RiserDragSource::mouseDrag (const juce::MouseEvent& e)
 {
     if (dragging || e.getDistanceFromDragStart() < 6)
         return;
@@ -139,28 +254,140 @@ void RiserView::mouseDrag (const juce::MouseEvent& e)
     if (file != juce::File())
         juce::DragAndDropContainer::performExternalDragDropOfFiles (
             { file.getFullPathName() }, false, this,
-            [safe = juce::Component::SafePointer<RiserView> (this)] { if (safe != nullptr) safe->dragging = false; });
+            [safe = juce::Component::SafePointer<RiserDragSource> (this)] { if (safe != nullptr) safe->dragging = false; });
+}
+
+void DragPill::paint (juce::Graphics& g)
+{
+    const auto area = getLocalBounds().toFloat();
+    const auto ready = processor.getRiser() != nullptr;
+    if (ready)
+    {
+        g.setGradientFill ({ rising, area.getTopLeft(), impact, area.getTopRight(), false });
+        g.fillRoundedRectangle (area, area.getHeight() * 0.5f);
+        if (isMouseOver())
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.2f));
+            g.fillRoundedRectangle (area, area.getHeight() * 0.5f);
+        }
+    }
+    else
+        drawGlass (g, area, area.getHeight() * 0.5f, 0.8f);
+
+    g.setColour (ready ? ink : muted);
+    g.setFont (font (15.0f, true));
+    g.drawText (ready ? "DRAG TO PROJECT" : processor.getSource().empty() ? "DROP A VOCAL" : "NOTHING AUDIBLE HERE",
+                getLocalBounds(), juce::Justification::centred);
+}
+
+//==============================================================================
+bool RingView::hitTest (int x, int y)
+{
+    const auto distance = getLocalBounds().toFloat().getCentre().getDistanceFrom ({ (float) x, (float) y });
+    return distance > innerRadius - 10.0f && distance < outerRadius + 8.0f;
+}
+
+void RingView::riserChanged()
+{
+    const auto audio = processor.getRiser();
+    for (int i = 0; i < numBars; ++i)
+        target[(size_t) i] = audio == nullptr ? 0.0f
+            : peakBetween (*audio, (double) audio->size() * i / numBars, (double) audio->size() * (i + 1) / numBars) / 0.7f;
+}
+
+void RingView::advance()
+{
+    const auto previewing = processor.isPreviewing(), empty = processor.getRiser() == nullptr;
+    bool moving = previewing || previewing != wasPreviewing || empty;
+    wasPreviewing = previewing;
+
+    for (size_t i = 0; i < target.size(); ++i)
+        if (const auto gap = target[i] - shown[i]; std::abs (gap) > 0.002f)
+        {
+            shown[i] += gap * 0.25f;
+            moving = true;
+        }
+
+    const auto at = (size_t) juce::jlimit (0, numBars - 1, (int) (processor.getPreviewPosition() * numBars));
+    const auto wantedGlow = previewing ? shown[at] : 0.0f;
+    moving = moving || std::abs (wantedGlow - glow) > 0.01f;
+    glow += (wantedGlow - glow) * 0.3f;
+    phase += 0.04f;
+
+    if (moving)
+        repaint();
+}
+
+void RingView::paint (juce::Graphics& g)
+{
+    const auto centre = getLocalBounds().toFloat().getCentre();
+    const auto empty = processor.getRiser() == nullptr;
+    const auto previewing = processor.isPreviewing();
+    const auto position = (float) processor.getPreviewPosition();
+    constexpr auto gap = 0.10f; // radians left open either side of twelve o'clock
+    constexpr auto sweep = juce::MathConstants<float>::twoPi - 2.0f * gap;
+
+    if (glow > 0.01f)
+    {
+        const auto r = outerRadius + 10.0f;
+        g.setGradientFill ({ heat (position).withAlpha (0.35f * glow), centre, heat (position).withAlpha (0.0f), centre.translated (r, 0.0f), true });
+        g.fillEllipse (juce::Rectangle<float> (r * 2.0f, r * 2.0f).withCentre (centre));
+    }
+
+    const auto spoke = [&] (float angle, float from, float to, float width)
+    {
+        juce::Path p;
+        p.startNewSubPath (centre.getPointOnCircumference (from, angle));
+        p.lineTo (centre.getPointOnCircumference (to, angle));
+        g.strokePath (p, { width, juce::PathStrokeType::curved, juce::PathStrokeType::rounded });
+    };
+
+    for (int i = 0; i < numBars; ++i)
+    {
+        const auto progress = (float) i / (float) (numBars - 1);
+        const auto angle = gap + progress * sweep;
+        const auto idle = empty ? 0.05f + 0.05f * (1.0f + std::sin (progress * 25.0f - phase)) * progress : 0.0f;
+        const auto height = juce::jmax (idle, juce::jmin (1.0f, shown[(size_t) i])) * (outerRadius - innerRadius - 6.0f);
+        const auto upcoming = previewing && progress > position;
+        const auto colour = heat (progress).withMultipliedAlpha (empty ? 0.55f : upcoming ? 0.35f : 1.0f);
+
+        if (! empty && ! upcoming)
+        {
+            g.setColour (colour.withMultipliedAlpha (0.16f));
+            spoke (angle, innerRadius, innerRadius + height, 7.0f);
+        }
+        g.setColour (colour);
+        spoke (angle, innerRadius, innerRadius + juce::jmax (0.5f, height), 2.2f);
+    }
+
+    if (previewing)
+    {
+        g.setColour (chalk);
+        spoke (gap + position * sweep, innerRadius - 5.0f, outerRadius, 2.0f);
+    }
 }
 
 //==============================================================================
 void SourceView::paint (juce::Graphics& g)
 {
     const auto area = getLocalBounds().toFloat();
-    g.setColour (panel);
-    g.fillRoundedRectangle (area, 6.0f);
+    drawGlass (g, area, 10.0f, 0.7f);
 
     const auto& source = processor.getSource();
     if (source.empty())
         return;
 
     const auto total = (double) source.size();
-    drawWave (g, area.reduced (0.0f, 5.0f), source, viewStart * total, (viewStart + viewLength) * total, muted);
+    drawWave (g, area.reduced (2.0f, 6.0f), source, viewStart * total, (viewStart + viewLength) * total, muted);
 
     const auto marker = (processor.getStartSeconds() * processor.getSourceRate() / total - viewStart) / viewLength;
     if (marker >= 0.0 && marker <= 1.0)
     {
-        g.setColour (accent);
-        g.fillRect ((float) marker * (area.getWidth() - 2.0f), 0.0f, 2.0f, area.getHeight());
+        const auto x = (float) marker * (area.getWidth() - 2.0f);
+        g.setGradientFill ({ impact.withAlpha (0.28f), x, 0.0f, impact.withAlpha (0.0f), x + 40.0f, 0.0f, false });
+        g.fillRect (juce::Rectangle<float> (x, 0.0f, 40.0f, area.getHeight()).getIntersection (area));
+        g.setColour (impact);
+        g.fillRoundedRectangle (x, 0.0f, 2.0f, area.getHeight(), 1.0f);
     }
 }
 
@@ -188,14 +415,14 @@ Vocal08Editor::Vocal08Editor (Vocal08Processor& p) : AudioProcessorEditor (p), p
 {
     setLookAndFeel (&look);
 
-    for (auto* c : std::initializer_list<juce::Component*> { &riserView, &sourceView, &length, &listen, &loop, &capture, &open,
+    for (auto* c : std::initializer_list<juce::Component*> { &ring, &dragPill, &sourceView, &length, &listen, &loop, &capture, &open,
                                                              &vox, &inst, &phone, &chorus, &drive, &tremolo, &presets })
         addAndMakeVisible (c);
 
     length.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
     length.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
     length.setTitle ("Riser length");
-    length.onValueChange = [this] { repaint(); };
+    length.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
     lengthAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (processor.parameters, "length", length);
 
     inst.setClickingTogglesState (true);
@@ -204,7 +431,7 @@ Vocal08Editor::Vocal08Editor (Vocal08Processor& p) : AudioProcessorEditor (p), p
     vox.setToggleState (true, juce::dontSendNotification);
     instAttachment = std::make_unique<ButtonAttachment> (processor.parameters, "mode", inst);
 
-    const std::pair<juce::TextButton*, const char*> effects[] { { &phone, "phone" }, { &chorus, "chorus" },
+    const std::pair<IconButton*, const char*> effects[] { { &phone, "phone" }, { &chorus, "chorus" },
                                                                 { &drive, "drive" }, { &tremolo, "tremolo" } };
     for (const auto& [button, id] : effects)
     {
@@ -217,6 +444,9 @@ Vocal08Editor::Vocal08Editor (Vocal08Processor& p) : AudioProcessorEditor (p), p
     loop.onClick = [this] { processor.loop = loop.getToggleState(); };
     listen.onClick = [this] { processor.setPreviewing (! processor.isPreviewing()); };
     open.onClick = [this] { browse(); };
+    listen.setEnabled (processor.getRiser() != nullptr);
+    listen.setTooltip ("Listen to the riser");
+    loop.setTooltip ("Loop the preview");
     capture.setTooltip ("Records this track while your project plays. Click again to stop.");
     capture.onClick = [this]
     {
@@ -241,8 +471,9 @@ Vocal08Editor::Vocal08Editor (Vocal08Processor& p) : AudioProcessorEditor (p), p
     presets.onChange = [this] { applyPreset (presets.getSelectedId() - 1); };
 
     processor.addChangeListener (this);
+    ring.riserChanged();
     startTimerHz (30);
-    setSize (480, 620);
+    setSize (560, 740);
 }
 
 Vocal08Editor::~Vocal08Editor()
@@ -271,15 +502,22 @@ void Vocal08Editor::applyPreset (int index)
     }
 }
 
+void Vocal08Editor::changeListenerCallback (juce::ChangeBroadcaster*)
+{
+    ring.riserChanged();
+    repaint();
+}
+
 void Vocal08Editor::timerCallback()
 {
-    listen.setButtonText (processor.isPreviewing() ? "STOP" : "LISTEN");
+    listen.setShowsStop (processor.isPreviewing());
     listen.setEnabled (processor.getRiser() != nullptr);
     capture.setToggleState (processor.isCapturing(), juce::dontSendNotification);
-    capture.setButtonText (processor.isCapturing() ? "STOP " + juce::String (processor.getCapturedSeconds(), 1) + "s" : "CAPTURE");
-    if (processor.isPreviewing())
-        riserView.repaint();
-    repaint (0, 0, getWidth(), 56);
+    capture.setButtonText (processor.isCapturing() ? "STOP " + juce::String (processor.getCapturedSeconds(), 1) : "CAPTURE");
+    ring.advance();
+
+    if (! juce::approximatelyEqual (std::exchange (shownBpm, processor.getBpm()), processor.getBpm()))
+        repaint (460, 70, 100, 60);
 }
 
 bool Vocal08Editor::isInterestedInFileDrag (const juce::StringArray& files)
@@ -323,57 +561,77 @@ void Vocal08Editor::browse()
 //==============================================================================
 void Vocal08Editor::paint (juce::Graphics& g)
 {
-    g.fillAll (ink);
+    g.drawImage (background, getLocalBounds().toFloat());
 
-    g.setFont (font (30.0f, true));
-    g.setColour (accent);
-    g.drawText ("08", 20, 12, 42, 34, juce::Justification::centredLeft);
+    g.setFont (font (32.0f, true));
+    g.setGradientFill ({ rising, 24.0f, 0.0f, impact, 64.0f, 0.0f, false });
+    g.drawText ("08", 24, 14, 46, 38, juce::Justification::centredLeft);
     g.setColour (chalk);
-    g.drawText ("Vocal", 62, 12, 100, 34, juce::Justification::centredLeft);
+    g.setFont (font (32.0f));
+    g.drawText ("Vocal", 70, 14, 120, 38, juce::Justification::centredLeft);
 
+    g.setColour (chalk);
+    g.setFont (font (24.0f, true));
+    g.drawText (juce::String (processor.getBpm(), 1), 460, 74, 76, 26, juce::Justification::centredRight);
     g.setColour (muted);
     g.setFont (font (13.0f));
-    g.drawText (juce::String (processor.getBpm(), 1) + " BPM", 210, 12, 90, 34, juce::Justification::centredRight);
+    g.drawText ("BPM", 460, 100, 76, 16, juce::Justification::centredRight);
 
     const auto label = status.isNotEmpty() ? status
-                     : processor.getSource().empty() ? juce::String ("No vocal loaded")
-                     : processor.getSourceName() + "  (click to set the start, scroll to zoom)";
-    g.setColour (status.isNotEmpty() ? accent : muted);
-    g.drawFittedText (label, 20, 238, getWidth() - 40, 18, juce::Justification::centredLeft, 1);
-
-    g.setColour (chalk);
-    g.setFont (font (20.0f, true));
-    g.drawText (length.getTextFromValue (length.getValue()), 0, 520, getWidth(), 24, juce::Justification::centred);
+                     : processor.getSource().empty() ? juce::String ("Drop a file, open one, or capture this track")
+                     : processor.getSourceName() + "  /  click to set the start, scroll to zoom";
+    g.setColour (status.isNotEmpty() ? impact : muted);
+    g.setFont (font (14.0f));
+    g.drawFittedText (label, 24, 562, getWidth() - 48, 18, juce::Justification::centredLeft, 1);
 }
 
 void Vocal08Editor::paintOverChildren (juce::Graphics& g)
 {
     if (! dropHover)
         return;
-    g.setColour (accent.withAlpha (0.14f));
+    g.setColour (rising.withAlpha (0.12f));
     g.fillAll();
-    g.setColour (accent);
+    g.setColour (rising);
     g.drawRect (getLocalBounds(), 3);
 }
 
 void Vocal08Editor::resized()
 {
-    presets.setBounds (316, 14, 144, 30);
-    riserView.setBounds (20, 60, 440, 170);
-    sourceView.setBounds (20, 260, 440, 44);
-
-    const auto layoutRow = [] (juce::Rectangle<int> row, std::initializer_list<juce::Component*> items)
+    // The backdrop never changes, so it is drawn once: a horizon glow and faint orbits.
+    background = juce::Image (juce::Image::RGB, getWidth() * 2, getHeight() * 2, true);
     {
-        const auto width = (row.getWidth() - 8 * ((int) items.size() - 1)) / (int) items.size();
-        for (auto* item : items)
+        juce::Graphics g (background);
+        g.addTransform (juce::AffineTransform::scale (2.0f));
+        g.fillAll (ink);
+        const juce::Point<float> centre (280.0f, 282.0f);
+        g.setGradientFill ({ juce::Colour (0xff12384a), centre, ink.withAlpha (0.0f), centre.translated (330.0f, 0.0f), true });
+        g.fillAll();
+        g.setGradientFill ({ impact.withAlpha (0.13f), 280.0f, -60.0f, impact.withAlpha (0.0f), 280.0f, 190.0f, true });
+        g.fillAll();
+        for (int i = 0; i < 6; ++i)
         {
-            item->setBounds (row.removeFromLeft (width));
-            row.removeFromLeft (8);
+            const auto r = 226.0f + (float) (i * i) * 9.0f + (float) i * 14.0f;
+            g.setColour (glass.withAlpha (0.085f - 0.012f * (float) i));
+            g.drawEllipse (juce::Rectangle<float> (r * 2.0f, r * 2.0f).withCentre (centre), 1.0f);
         }
-    };
-    layoutRow ({ 20, 314, 440, 32 }, { &open, &capture, &listen, &loop });
-    length.setBounds (150, 354, 180, 164);
-    vox.setBounds (36, 418, 72, 32);
-    inst.setBounds (372, 418, 72, 32);
-    layoutRow ({ 20, 564, 440, 36 }, { &phone, &chorus, &drive, &tremolo });
+    }
+
+    presets.setBounds (376, 18, 160, 34);
+    ring.setBounds (60, 62, 440, 440);
+    length.setBounds (170, 172, 220, 220);
+    vox.setBounds (24, 78, 64, 32);
+    inst.setBounds (24, 116, 64, 32);
+    listen.setBounds (24, 436, 64, 64);
+    loop.setBounds (472, 436, 64, 64);
+    dragPill.setBounds (170, 510, 220, 38);
+    sourceView.setBounds (24, 584, 320, 48);
+    open.setBounds (352, 584, 76, 48);
+    capture.setBounds (436, 584, 100, 48);
+
+    int x = 24;
+    for (auto* effect : { &phone, &chorus, &drive, &tremolo })
+    {
+        effect->setBounds (x, 648, 122, 70);
+        x += 130;
+    }
 }

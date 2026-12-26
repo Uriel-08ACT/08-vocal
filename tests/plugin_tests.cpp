@@ -61,6 +61,7 @@ int main (int argc, char** argv)
     std::unique_ptr<juce::AudioProcessorEditor> editor (plugin->createEditor());
     juce::MidiBuffer midi;
     juce::AudioBuffer<float> block (2, 512);
+    block.clear();
 
     if (shots != juce::File())
         screenshot (*editor, shots.getChildFile ("empty.png"));
@@ -72,19 +73,22 @@ int main (int argc, char** argv)
     {
         const auto riser = plugin->getRiser();
         check (riser != nullptr && riser->size() == 44100, "default riser is half a bar at 120 BPM");
-        if (shots != juce::File())
-            screenshot (*editor, shots.getChildFile ("loaded.png"));
-
         const auto file = plugin->writeRiserFile();
         created.push_back (file);
         juce::AudioFormatManager formats;
         formats.registerBasicFormats();
         std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-        check (reader != nullptr && reader->lengthInSamples == 44100 && reader->sampleRate == 44100.0, "exports a matching wav");
+        check (reader != nullptr && reader->lengthInSamples == 44100 && juce::approximatelyEqual (reader->sampleRate, 44100.0), "exports a matching wav");
         const auto second = plugin->writeRiserFile();
         created.push_back (second);
         check (second != file, "exports never overwrite each other");
 
+        plugin->setPreviewing (true);
+        for (int i = 0; i < 60; ++i)
+            plugin->processBlock (block, midi);
+        wait (900, [&] {
+        if (shots != juce::File())
+            screenshot (*editor, shots.getChildFile ("playing.png"));
         plugin->setPreviewing (true);
         float peak = 0.0f;
         int blocks = 0;
@@ -123,7 +127,10 @@ int main (int argc, char** argv)
             check (plugin->getRiser() != nullptr, "capture renders a riser");
             check (restored->getRiser() != nullptr && std::abs (restored->getStartSeconds() - 1.5) < 1e-6
                        && restored->parameters.getRawParameterValue ("drive")->load() > 0.5f, "project state restores");
+            if (shots != juce::File())
+                screenshot (*editor, shots.getChildFile ("captured.png"));
             juce::MessageManager::getInstance()->stopDispatchLoop();
+        });
         });
     });
 

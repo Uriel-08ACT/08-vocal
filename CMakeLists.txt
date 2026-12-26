@@ -44,8 +44,12 @@ target_compile_definitions(Vocal08 PUBLIC
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0)
 
+juce_add_binary_data(Vocal08Assets SOURCES
+    assets/ChakraPetch-Medium.ttf
+    assets/ChakraPetch-Bold.ttf)
+
 target_link_libraries(Vocal08
-    PRIVATE juce::juce_audio_utils
+    PRIVATE juce::juce_audio_utils Vocal08Assets
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
 # The engine is plain C++ with no JUCE dependency, so its tests build in seconds.
